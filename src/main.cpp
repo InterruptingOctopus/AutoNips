@@ -1,73 +1,78 @@
-#include "PrismaUI_API.h"
-#include <keyhandler/keyhandler.h>
+#include "pch.h"
+#include "Config.h"
 
-PRISMA_UI_API::IVPrismaUI1* PrismaUI;
+namespace AutoNips {
+    // XPMSSE Node Constants
+    static constexpr auto NodeL = "MagicNippleLeft [MNL]"sv;
+    static constexpr auto NodeR = "MagicNippleRight [MNR]"sv;
+    static constexpr auto AnchorL = "CME L Breast [LBrp]"sv;
+    static constexpr auto AnchorR = "CME R Breast [RBrp]"sv;
 
-static void SKSEMessageHandler(SKSE::MessagingInterface::Message* message)
-{
-    switch (message->type) {
-    case SKSE::MessagingInterface::kDataLoaded:
-        // 1. Initialize PrismaUI API
-        PrismaUI = static_cast<PRISMA_UI_API::IVPrismaUI1*>(PRISMA_UI_API::RequestPluginAPI(PRISMA_UI_API::InterfaceVersion::V1));
+    void SyncMagicNodes(RE::Actor* a_actor) {
+        if (!Config::bEnabled || !a_actor || !a_actor->Is3DLoaded()) return;
 
-        // 2. Create view and call "Invoke" method to send JavaScript code to view when DOM is ready.
-        PrismaView view = PrismaUI->CreateView("PrismaUI-Example-UI/index.html", [](PrismaView view) -> void {
-            // View DOM is ready then you can use Invoke here (make sure that your JS methods are available after DOM is ready).
-            logger::info("View DOM is ready {}", view);
+        auto root = a_actor->Get3D();
+        if (!root) return;
 
-            PrismaUI->Invoke(view, "updateFocusLabel('No. But press F3 to focus!')");
-        });
+        // Iterate through both sides
+        for (int i = 0; i < 2; ++i) {
+            auto magicName = (i == 0) ? NodeL : NodeR;
+            auto anchorName = (i == 0) ? AnchorL : AnchorR;
 
-        // 3. Also you could to register JS listener to handling JS methods calls.
-        PrismaUI->RegisterJSListener(view, "sendDataToSKSE", [](std::string data) -> void {
-            logger::info("Received data from JS: {}", data);
-        });
+            auto magicNode = root->GetObjectByName(magicName);
+            auto anchorNode = root->GetObjectByName(anchorName);
 
-        // Next lines is custom KEY DOWN / KEY UP realisation which bases at "src/keyhandler".
-        KeyHandler::RegisterSink();
-        KeyHandler* keyHandler = KeyHandler::GetSingleton();
-        const uint32_t TOGGLE_FOCUS_KEY = 0x3D; // F3 key
-        
-        // Press F3 to focus/unfocus view in-game.
-        KeyHandlerEvent toggleEventHandler = keyHandler->Register(TOGGLE_FOCUS_KEY, KeyEventType::KEY_DOWN, [view]() {
-            auto hasFocus = PrismaUI->HasFocus(view);
-            
-            if (!hasFocus) {
-                // Focus
-                if (PrismaUI->Focus(view)) {
-                    PrismaUI->Invoke(view, "updateFocusLabel('Yeah, it is focused! Press F3 again to unfocus.')");
-                }
+            if (magicNode && anchorNode) {
+                // We sync the local translation of the Magic Node 
+                // to the CME node which is driven by BodyMorphs.
+                magicNode->local.translate = anchorNode->local.translate;
+                
+                // Apply the InterruptingOctopus custom offsets from the .ini
+                magicNode->local.translate.y += Config::fForwardOffset;
+                magicNode->local.translate.z += Config::fUpOffset;
+
+                // Notify the engine that the scene graph has changed
+                RE::NiUpdateData data;
+                magicNode->Update(data);
             }
-            else {
-                // Unfocus
-                PrismaUI->Unfocus(view);
-                PrismaUI->Invoke(view, "updateFocusLabel('Nah, it is not focused.')");
-            }
-        });
+        }
+    }
 
-        // If you want to unregister the key event handlers:
-        // keyHandler->Unregister(toggleEventHandler);
-        break;
+    // VTable Hook for Character::Update
+    struct CharacterUpdateHook {
+        static void thunk(RE::Character* a_self, float a_delta) {
+            func(a_self, a_delta);
+            // AutoNips currently focuses on the player, 
+            // but can be extended to NPCs by removing the check below.
+            if (a_self->IsPlayerRef()) {
+                SyncMagicNodes(a_self);
+            }
+        }
+        static inline REL::Relocation<decltype(thunk)> func;
+    };
+
+    void Initialize() {
+        // 0xAD is the standard vtable index for Character::Update in SE/AE
+        REL::Relocation<std::uintptr_t> characterVtbl{ RE::VTABLE_Character[0] };
+        CharacterUpdateHook::func = characterVtbl.write_vfunc(0xAD, CharacterUpdateHook::thunk);
     }
 }
 
-extern "C" DLLEXPORT bool SKSEAPI SKSEPlugin_Load(const SKSE::LoadInterface* a_skse)
-{
-    REL::Module::reset();
-
-    auto g_messaging = reinterpret_cast<SKSE::MessagingInterface*>(a_skse->QueryInterface(SKSE::LoadInterface::kMessaging));
-
-    if (!g_messaging) {
-        logger::critical("Failed to load messaging interface! This error is fatal, plugin will not load.");
-        return false;
-    }
-
-    logger::info("{} v{}"sv, Plugin::NAME, Plugin::VERSION.string());
-
+/**
+ * SKSE Plugin Entry Point
+ */
+SKSEPluginLoad(const SKSE::LoadInterface* a_skse) {
     SKSE::Init(a_skse);
-    SKSE::AllocTrampoline(1 << 10);
+    
+    Config::Load();
+    AutoNips::Initialize();
 
-    g_messaging->RegisterListener("SKSE", SKSEMessageHandler);
+    auto messaging = SKSE::GetMessagingInterface();
+    messaging->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
+        if (a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
+            // Plugin is now active and data is loaded.
+        }
+    });
 
     return true;
 }
